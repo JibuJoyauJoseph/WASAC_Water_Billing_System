@@ -1,0 +1,140 @@
+version: '3.9'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WASAC Water Billing Management System — Docker Compose
+# Services: frontend (React/nginx) · backend (Node/Express) · db (MySQL) · redis
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── MySQL Database ────────────────────────────────────────────────────────
+  db:
+    image: mysql:8.0
+    container_name: wbms_db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root_secure_pass
+      MYSQL_DATABASE:      water_billing
+      MYSQL_USER:          wbms_user
+      MYSQL_PASSWORD:      wbms_secure_pass
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "3306:3306"
+    networks:
+      - wbms_net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "wbms_user", "-pwbms_secure_pass"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Redis Cache ───────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: wbms_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass redis_secure_pass
+    volumes:
+      - redis_data:/data
+    networks:
+      - wbms_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redis_secure_pass", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Node.js Backend API ───────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+    container_name: wbms_backend
+    restart: unless-stopped
+    env_file: ./backend/.env
+    environment:
+      NODE_ENV:    production
+      PORT:        5000
+      DB_HOST:     db
+      DB_PORT:     3306
+      DB_NAME:     water_billing
+      DB_USER:     wbms_user
+      DB_PASSWORD: wbms_secure_pass
+      REDIS_HOST:  redis
+      REDIS_PORT:  6379
+      JWT_SECRET:  change_this_jwt_secret_in_production_min_32_chars
+      JWT_EXPIRES_IN: 24h
+      FRONTEND_URL: http://localhost
+    ports:
+      - "5000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - wbms_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5000/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  # ── React Frontend (nginx) ────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: production
+    container_name: wbms_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - wbms_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  # ── DB Migration + Seeder (runs once then exits) ──────────────────────────
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+    container_name: wbms_migrate
+    command: sh -c "node src/config/migrate.js && node src/config/seed.js"
+    environment:
+      DB_HOST:     db
+      DB_PORT:     3306
+      DB_NAME:     water_billing
+      DB_USER:     wbms_user
+      DB_PASSWORD: wbms_secure_pass
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - wbms_net
+    restart: "no"
+
+# ── Volumes ───────────────────────────────────────────────────────────────────
+volumes:
+  db_data:
+    driver: local
+  redis_data:
+    driver: local
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  wbms_net:
+    driver: bridge
